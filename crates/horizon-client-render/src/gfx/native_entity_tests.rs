@@ -208,6 +208,7 @@ fn a_pack_reads_the_light_source_tier_the_engine_s_look_reads() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
     let sampler = device.create_sampler(&Default::default());
@@ -291,6 +292,7 @@ fn a_pack_reads_the_light_source_tier_the_engine_s_look_reads() {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -624,6 +626,7 @@ fn an_entity_s_surface_is_present_where_its_depth_is() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
@@ -715,6 +718,7 @@ fn an_entity_s_surface_is_present_where_its_depth_is() {
                 format,
                 usage: usage | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -877,6 +881,7 @@ fn engine_coverage_discards_before_the_entity_stage_runs() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let pixels = [255u8, 255, 255, alpha].repeat(16);
         queue.write_texture(
@@ -948,6 +953,7 @@ fn engine_coverage_discards_before_the_entity_stage_runs() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target.create_view(&Default::default());
 
