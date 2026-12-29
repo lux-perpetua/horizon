@@ -15,6 +15,11 @@ type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 /// An HTTP server on a free local port answering every request with `status`.
 fn mock_server(status: u16) -> (String, Seen) {
+    mock_server_with(status, || {})
+}
+
+/// [`mock_server`], running `before` ahead of each answer.
+fn mock_server_with(status: u16, before: impl Fn() + Send + 'static) -> (String, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen: Seen = Arc::default();
@@ -46,6 +51,7 @@ fn mock_server(status: u16) -> (String, Seen) {
                 .collect::<Vec<_>>()
                 .join(" ");
             log.lock().unwrap().push((line, body));
+            before();
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -199,6 +205,133 @@ fn a_refused_batch_is_dropped() {
     assert_eq!(upload::flush(&home, &url), Flush::Later);
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert!(outbox::pending(&home).is_empty());
+}
+
+/// A benchmark report of 120,000 random hexadecimal digits, which compresses to about half.
+fn noisy(seed: u64) -> Item {
+    let mut state = seed;
+    let digits = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        format!("{:016x}", state ^ (state >> 29))
+    });
+    let mut pad: String = digits.take(120_000 / 16).collect();
+    pad.shrink_to_fit();
+    let report = serde_json::json!({ "pad": pad });
+    Item::new(Source::Launcher, "0.1.5", Payload::Benchmark(report))
+}
+
+fn noisy_outbox(name: &str) -> PathBuf {
+    let home = home(name);
+    answer(&home, Choices::ALL);
+    for seed in 0..6 {
+        leftover(
+            &home,
+            &noisy(seed),
+            &format!("00000{seed}-benchmark-a.json"),
+        );
+    }
+    home
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_batch_too_large_once_compressed_is_sent_in_halves() {
+    let (url, seen) = mock_server(204);
+    let home = noisy_outbox("compressed");
+    assert_eq!(
+        upload::flush(&home, &url),
+        Flush::Sent {
+            items: 6,
+            batches: 2
+        }
+    );
+    for (_, body) in seen.lock().unwrap().iter() {
+        assert_eq!(batch::decode(body).unwrap().items.len(), 3);
+    }
+    assert!(outbox::pending(&home).is_empty());
+}
+
+/// Deleting the data or turning it off between two batches keeps the second from leaving.
+#[test]
+#[ignore = "daily"]
+fn a_change_of_consent_stops_the_batches_after_it() {
+    let deleted: fn(&mut Consent) = |consent| assert!(consent.reset_install_id());
+    let turned_off: fn(&mut Consent) = |consent| consent.answer(Choices::default());
+    for (name, change) in [("deleted", deleted), ("turned-off", turned_off)] {
+        let home = noisy_outbox(name);
+        let at_home = home.clone();
+        let (url, seen) = mock_server_with(204, move || {
+            // No deletion starts while the batch is out.
+            assert!(upload::hold_now(&at_home).unwrap().is_none());
+            let mut consent = Consent::load(&at_home);
+            change(&mut consent);
+            consent.save(&at_home).unwrap();
+        });
+        let (items, batches) = (3, 1);
+        assert_eq!(
+            upload::flush(&home, &url),
+            Flush::Sent { items, batches },
+            "{name}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "{name}");
+    }
+}
+
+/// A folder in the lock file's place can't be locked: from the start, or after the first batch.
+#[test]
+#[ignore = "daily"]
+fn nothing_is_sent_without_the_lock() {
+    let block = |home: &Path| {
+        let lock = horizon_telemetry::dir(home).join("upload.lock");
+        let _ = std::fs::rename(&lock, lock.with_extension("moved"));
+        std::fs::create_dir(&lock).unwrap();
+    };
+    for sent in [0, 1] {
+        let home = noisy_outbox("unlocked");
+        let at_home = home.clone();
+        let (url, seen) = mock_server_with(204, move || block(&at_home));
+        if sent == 0 {
+            block(&home);
+        }
+        assert!(matches!(upload::flush(&home, &url), Flush::Failed(_)));
+        assert_eq!(seen.lock().unwrap().len(), sent);
+        assert_eq!(outbox::pending(&home).len(), 6 - 3 * sent);
+        // It goes on once the file can be locked again.
+        std::fs::remove_dir(horizon_telemetry::dir(&home).join("upload.lock")).unwrap();
+        let (url, _) = mock_server(204);
+        assert!(matches!(upload::flush(&home, &url), Flush::Sent { .. }));
+        assert!(outbox::pending(&home).is_empty());
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_batch_refused_as_too_large_is_tried_smaller() {
+    let (url, seen) = mock_server(413);
+    let home = home("too-large");
+    answer(&home, Choices::ALL);
+    leftover(&home, &crash(), "000001-crash-a.json");
+    leftover(&home, &crash(), "000002-crash-b.json");
+    assert_eq!(upload::flush(&home, &url), Flush::Later);
+    let sizes: Vec<usize> = (seen.lock().unwrap().iter())
+        .map(|(_, body)| batch::decode(body).unwrap().items.len())
+        .collect();
+    assert_eq!(sizes, [2, 1, 1]);
+    // Refused on their own too: they can't be sent.
+    assert!(outbox::pending(&home).is_empty());
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_refusal_that_is_not_about_the_items_keeps_them() {
+    for status in [401, 404, 408, 415, 425] {
+        let (url, _) = mock_server(status);
+        let home = home("not-the-items");
+        answer(&home, Choices::ALL);
+        assert!(outbox::push(&home, &crash()).unwrap());
+        assert!(matches!(upload::flush(&home, &url), Flush::Failed(_)));
+        assert_eq!(outbox::pending(&home).len(), 1, "{status}");
+    }
 }
 
 #[test]
